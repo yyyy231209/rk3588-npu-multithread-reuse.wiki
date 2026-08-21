@@ -1,35 +1,31 @@
-# 架构详解 · Wiki
+# 架构详解
 
-> **Architecture Deep-Dive** — 6 workers × 3 NPU cores with `core_mask` round-robin, DMA buffer pool rotation, and the full pipeline (capture → RGA resize → NPU inference → post-process → draw).
+读代码时最容易混淆两件事：哪些部分沿用 Rockchip 示例，哪些部分是这个仓库新增的调度逻辑；同时，DMA-BUF 的使用并不等于整条链路没有 CPU 拷贝。本页按代码边界、核绑定和内存路径依次说明。
 
----
+## 官方实现与本仓库调度层的边界
 
-## 总体思想 / Design Philosophy
-
-这个仓库**不自己写 YOLO 检测框架**，而是复用官方三件套：
+这个仓库不自己写 YOLO 检测框架，而是复用官方三件套：
 
 - 官方 `rknn_api.h`（RKNN Runtime API）；
 - 官方 `yolov8_pose.rknn` 模型（来自 `rknn_model_zoo`）；
 - 官方后处理（`include_yolo/postprocess.cc`：NMS + 17 关键点解码）。
 
-你自己只写**多线程调度**：`thread.cpp`（主线程）+ `worker.cpp`（worker）+ `dma_queue.cpp`（DMA 池）。
+自己只写多线程调度：`thread.cpp`（主线程）+ `worker.cpp`（worker）+ `dma_queue.cpp`（DMA 池）。
 
 | 环节 | 用谁 | 文件 | 是否自写 |
 |------|------|------|----------|
-| NPU 初始化/查询/推理 | 官方 | `rknn_api.h` + `yolov8-pose.cc` | ❌ |
-| 后处理（解码/NMS/关键点） | 官方 | `include_yolo/postprocess.cc` | ❌ |
-| 缩放/letterbox | 官方 | `utils/image_utils.c` | ❌ |
-| 画框/画骨架 | 官方 | `utils/image_drawing.c` | ❌ |
-| DMA-BUF 分配 | 官方 | `include_yolo/dma_alloc.cpp` | ❌ |
-| **多线程调度（6×3 核）** | **你** | `thread.cpp` + `worker.cpp` | ✅ |
-| **多核绑定（core_mask）** | **你** | `thread.cpp` + `yolov8-pose.cc` | ✅ |
-| **缓冲池轮转** | **你** | `dma_queue.cpp` | ✅ |
+| NPU 初始化/查询/推理 | 官方 | `rknn_api.h` + `yolov8-pose.cc` | 否 |
+| 后处理（解码/NMS/关键点） | 官方 | `include_yolo/postprocess.cc` | 否 |
+| 缩放/letterbox | 官方 | `utils/image_utils.c` | 否 |
+| 画框/画骨架 | 官方 | `utils/image_drawing.c` | 否 |
+| DMA-BUF 分配 | 官方 | `include_yolo/dma_alloc.cpp` | 否 |
+| 多线程调度（6 worker × 3 核） | 自写 | `thread.cpp` + `worker.cpp` | 是 |
+| 多核绑定（core_mask） | 自写 | `thread.cpp` + `yolov8-pose.cc` | 是 |
+| 缓冲池轮转 | 自写 | `dma_queue.cpp` | 是 |
 
----
+## 多核绑定：6 个 worker 轮转占用 3 个 NPU 核
 
-## 1. 多核绑定：6 worker × 3 NPU 核 / Core Binding
-
-RK3588 的 NPU 有 3 个核心（`CORE_0/1/2`）。主线程创建 6 个 worker，用一行代码做**轮转绑定**：
+RK3588 的 NPU 有 3 个核心（`CORE_0/1/2`）。主线程创建 6 个 worker，用一行代码做轮转绑定：
 
 ```cpp
 #define NUM_THREADS 6
@@ -45,17 +41,15 @@ ctxs[i].core_mask = static_cast<rknn_core_mask>(1 << (i % 3));
 | 4 | 2 | NPU CORE_1 |
 | 5 | 4 | NPU CORE_2 |
 
-`core_mask` 一路传到官方推理初始化，在 `init_yolov8_pose_model()` 里对官方 demo **只加一行**：
+`core_mask` 一路传到官方推理初始化，在 `init_yolov8_pose_model()` 里对官方 demo 只加一行：
 
 ```cpp
 ret = rknn_set_core_mask(ctx, core_mask);   // 把本 worker 的推理钉到指定 NPU 核
 ```
 
-于是 6 个 worker 各占一个核位（每核 2 线程），充分利用 NPU 多核并发。
+于是 6 个 worker 各占一个核位（每核 2 线程），3 个核并行处理。
 
----
-
-## 2. DMA 缓冲池轮转 / DMA Buffer Pool Rotation
+## DMA 缓冲池轮转
 
 `DMAFrameQueue`（`include_create/dma_queue.h`）在初始化时从 `/dev/dma_heap/system` 分配 6 组 src/dst buffer：
 
@@ -78,14 +72,12 @@ img_src_cpu[i] = cv::Mat(SRC_H, SRC_W, CV_8UC3, src_virt[i]);   // 绑定 DMA �
 ```
 
 - 每个 worker 独占一组 `src_rga[i]` / `dst_rga[i]`，互不争抢。
-- `cv::Mat` 绑定 `src_virt[i]` 虚拟地址后，`cap >> img` 由 OpenCV V4L2 后端把采集帧从内部 mmap 缓冲 **memcpy 写入**这块内存（一次 CPU 拷贝，不是驱动级零拷贝）；真正的零拷贝从 RGA `wrapbuffer_fd()` fd 透传才开始。
+- `cv::Mat` 绑定 `src_virt[i]` 虚拟地址后，`cap >> img` 由 OpenCV V4L2 后端把采集帧从内部 mmap 缓冲 memcpy 写入这块内存（一次 CPU 拷贝，不是驱动级零拷贝）；真正的零拷贝从 RGA `wrapbuffer_fd()` fd 透传才开始。
 - 除 6 组外，还额外分配 1 块 `red_fd/red_buf`（结果池），`get_frame()` 用 RGA `imcopy` 把完成帧按 `frame_id` 顺序拷出。
 
-**轮转机制**：主线程轮询 `ctx.idle`，谁空闲就把下一帧交给谁；worker 处理完置 `idle=true` 交还调度权。帧在被 worker 占用期间，其专属 buffer 不会被复用，天然无锁、无竞争。
+轮转机制：主线程轮询 `ctx.idle`，谁空闲就把下一帧交给谁；worker 处理完置 `idle=true` 交还调度权。帧在被 worker 占用期间，其专属 buffer 不会被复用，天然无锁、无竞争。
 
----
-
-## 3. 数据流 / Data Flow
+## 数据流
 
 ```
 V4L2 摄像头 (/dev/video21, 640×480 BGR)
@@ -103,7 +95,7 @@ NPU rknn_run (worker 按 core_mask 钉核)
 官方绘图 draw_rectangle/draw_line/draw_circle → 直接画到 dst DMA buffer
 ```
 
-**主线程**（`thread.cpp`）每轮：
+主线程（`thread.cpp`）每轮：
 
 ```cpp
 frame_id++;
@@ -119,7 +111,7 @@ cap >> idle_ctx->img;                  // OpenCV 采集（memcpy 进 DMA 内存�
 idle_ctx->cv.notify_one();             // 唤醒 worker
 ```
 
-**worker**（`worker.cpp`）每轮：
+worker（`worker.cpp`）每轮：
 
 ```cpp
 ctx.cv.wait(lk, [&ctx]{ return ctx.wakeup || ctx.stop; });
@@ -130,22 +122,18 @@ for (...) { draw_rectangle(...); draw_line(...); draw_circle(...); }
 ctx.idle.store(true);                                     // 交还调度权
 ```
 
----
-
-## 4. 内存路径：CPU 拷贝发生在哪里 / Memory Path
+## 内存路径：两处 CPU 拷贝
 
 | 阶段 | 机制 | CPU 是否搬运 |
 |------|------|--------------|
-| 摄像头 → src DMA | `cap >> img`：OpenCV V4L2 后端 memcpy | **1 次拷贝** |
+| 摄像头 → src DMA | `cap >> img`：OpenCV V4L2 后端 memcpy | 1 次拷贝 |
 | src → RGA | `wrapbuffer_fd()` 透传 fd | 零 |
 | RGA → dst DMA | RGA2 DMA 引擎直传 | 零 |
-| dst → NPU 输入 | `rknn_inputs_set` 只传 `virt_addr`（未传 `fd`） | **1 次拷贝** |
+| dst → NPU 输入 | `rknn_inputs_set` 只传 `virt_addr`（未传 `fd`） | 1 次拷贝 |
 
-⚠️ **当前实现边界**：全链路共有两处 CPU 拷贝。① 采集——`cap >> img` 经 OpenCV V4L2 后端 memcpy 进 DMA 内存（OpenCV 内部机制，非驱动级零拷贝）；② 推理——`inference_yolov8_pose_model()` 内部 `malloc` 一块临时 buffer，经 `convert_image_with_letterbox()`（letterbox，`bg_color=114`）拷贝一次后，由 RKNN 运行时搬进 NPU。其余环节（RGA `wrapbuffer_fd` fd 透传、DMA 池轮转）为零拷贝。优化方向见 [Performance-Tuning](Performance-Tuning)。
+当前实现边界：全链路共有两处 CPU 拷贝。① 采集——`cap >> img` 经 OpenCV V4L2 后端 memcpy 进 DMA 内存（OpenCV 内部机制，非驱动级零拷贝）；② 推理——`inference_yolov8_pose_model()` 内部 `malloc` 一块临时 buffer，经 `convert_image_with_letterbox()`（letterbox，`bg_color=114`）拷贝一次后，由 RKNN 运行时搬进 NPU。其余环节（RGA `wrapbuffer_fd` fd 透传、DMA 池轮转）为零拷贝。优化方向见[性能调优](Performance-Tuning)。
 
----
-
-## 5. 文件模块映射 / Module Map
+## 文件模块映射
 
 | 流程节点 | 文件 | 关键代码 |
 |---------|------|---------|
@@ -158,6 +146,4 @@ ctx.idle.store(true);                                     // 交还调度权
 | 后处理 + 绘制 | `include_create/worker.cpp` | `draw_rectangle/draw_line` |
 | 结果回收 | `include_create/dma_queue.cpp` | `get_frame()` |
 
----
-
-**回首页**：[Home](Home)
+返回[首页](Home)。
