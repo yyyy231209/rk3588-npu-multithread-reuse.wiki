@@ -23,30 +23,32 @@
 
 ## 快速开始 / Quick Start
 
-以仓库 `README.md` 为准：
+构建与运行以仓库 `README.md` 为准，最简流程：
 
 ```bash
-cmake -B build && cmake --build build -j
-./build/rk3588_npu_multithread_reuse <model.rknn>
+cd <仓库根目录>
+mkdir build && cd build
+cmake .. && make -j6
+cd ..
+sudo ./build/npu_pose_demo
 ```
+
+产物是 `build/npu_pose_demo`（`CMakeLists.txt` 中 `add_executable(npu_pose_demo ...)`），模型路径在 `thread.cpp` 中写死为 `./yolov8_pose.rknn`，因此必须在仓库根目录运行。
 
 ---
 
 ## 页面导航 / Navigation
 
-| 主题 | 位置 |
+| 主题 | 页面 |
 |---|---|
-| 架构与数据流 | `README.md`「架构」 |
-| 官方接口复用对照表（官方 vs 自写） | `README.md`「官方接口复用」 |
-| 模型来源 | `README.md`「模型」 |
-| 内存路径（拷贝 vs 零拷贝） | `README.md`「内存路径」 |
+| 快速开始（依赖/构建/运行/摄像头节点） | [Quick-Start](Quick-Start) |
+| 架构与数据流（6 worker × 3 核 / DMA 池 / 内存路径） | [Architecture-Deep-Dive](Architecture-Deep-Dive) |
+| 模型说明（来源 / 标签 / 换模型） | [Model-Guide](Model-Guide) |
+| 性能调优（core_mask / worker 数 / 优化方向） | [Performance-Tuning](Performance-Tuning) |
+| 软件环境（3rdparty / OpenCV / dma_heap） | [Software-Setup](Software-Setup) |
+| 常见问题（编译 / 摄像头 / FPS / 模型尺寸） | [FAQ-and-Troubleshooting](FAQ-and-Troubleshooting) |
 
----
-
-## 相关仓库 / Related
-
-- [zero-copy-tri-core-npu-inference](https://github.com/yyyy231209/zero-copy-tri-core-npu-inference) — 三核 NPU 检测生产版
-- [learn-rk3588](https://github.com/yyyy231209/learn-rk3588) — RK3588 开发教程
+> 官方代码 vs 自写代码的完整对照表见 [Architecture-Deep-Dive](Architecture-Deep-Dive) 与仓库 `README.md` 第 3 节。
 
 ---
 
